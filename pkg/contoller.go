@@ -20,6 +20,17 @@ type NetworkConnectionReconciler struct {
 	syncCtxCancel context.CancelFunc
 }
 
+const (
+	nickelDBusName = "com.github.shermp.nickeldbus"
+	nickelDBusPath = "/nickeldbus"
+	// NickelDBus uses the same string for its bus name and its interface.
+	nickelDBusInterface = nickelDBusName
+	// The daemon is started by udev early at boot, usually before Nickel loads NickelDBus. Allow it some time to show
+	// up on the bus before reporting it as missing.
+	nickelDBusStartupTimeout = 2 * time.Minute
+	nickelDBusPollInterval   = 5 * time.Second
+)
+
 var networkConnectionFailedErr = fmt.Errorf("network connection failed")
 
 func NewNetworkConnectionReconciler(config *Config, ctx context.Context) *NetworkConnectionReconciler {
@@ -29,7 +40,7 @@ func NewNetworkConnectionReconciler(config *Config, ctx context.Context) *Networ
 	}
 	ch := make(chan *dbus.Signal, 10)
 	call := conn.BusObject().Call("org.freedesktop.DBus.AddMatch", 0,
-		"type='signal',interface='com.github.shermp.nickeldbus',member='wmNetworkConnected',path='/nickeldbus'")
+		"type='signal',interface='"+nickelDBusName+"',member='wmNetworkConnected',path='"+nickelDBusPath+"'")
 	if call.Err != nil {
 		log.Fatalf("Failed to add D-Bus match: %v", call.Err)
 	}
@@ -42,7 +53,40 @@ func NewNetworkConnectionReconciler(config *Config, ctx context.Context) *Networ
 		wg:         &sync.WaitGroup{},
 	}
 	go n.dispatchMessages(ctx)
+	go n.checkNickelDBus(ctx, nickelDBusStartupTimeout, nickelDBusPollInterval)
 	return n
+}
+
+// checkNickelDBus waits for NickelDBus to be available on the system bus and logs an error if it is not within the
+// given timeout. Without it, no network connection signal is ever received. The daemon keeps listening in any case, as
+// the signals will be received if NickelDBus shows up later. It returns whether NickelDBus was found.
+func (n *NetworkConnectionReconciler) checkNickelDBus(ctx context.Context, timeout, interval time.Duration) bool {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		var available bool
+		err := n.conn.BusObject().CallWithContext(ctx, "org.freedesktop.DBus.NameHasOwner", 0,
+			nickelDBusName).Store(&available)
+		if err == nil && available {
+			log.Println("NickelDBus is available")
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-deadline.C:
+			if err != nil {
+				log.Println("ERROR: failed to check whether NickelDBus is available:", err)
+				return false
+			}
+			log.Printf("ERROR: NickelDBus is not available after %s. Files will not be synced until it is running. "+
+				"Check that it is installed: https://github.com/shermp/NickelDBus\n", timeout)
+			return false
+		case <-ticker.C:
+		}
+	}
 }
 
 func (n *NetworkConnectionReconciler) Run(ctx context.Context) {
@@ -114,8 +158,8 @@ func (n *NetworkConnectionReconciler) keepNetworkAlive(ctx context.Context) {
 			log.Println("[keepNetworkAlive] context closed")
 			return
 		case <-ticker.C:
-			obj := n.conn.Object("com.github.shermp.nickeldbus", "/nickeldbus")
-			call := obj.Call("com.github.shermp.nickeldbus.wfmConnectWirelessSilently", 0)
+			obj := n.conn.Object(nickelDBusName, nickelDBusPath)
+			call := obj.Call(nickelDBusInterface+".wfmConnectWirelessSilently", 0)
 			if call.Err != nil {
 				log.Println("Failed to notify Nickel", call.Err)
 			}
@@ -136,16 +180,16 @@ func (n *NetworkConnectionReconciler) dispatchMessages(ctx context.Context) {
 }
 
 func (n *NetworkConnectionReconciler) rescanBooks() {
-	obj := n.conn.Object("com.github.shermp.nickeldbus", "/nickeldbus")
-	call := obj.Call("com.github.shermp.nickeldbus.pfmRescanBooks", 0)
+	obj := n.conn.Object(nickelDBusName, nickelDBusPath)
+	call := obj.Call(nickelDBusInterface+".pfmRescanBooks", 0)
 	if call.Err != nil {
 		log.Println("Failed to rescan books", call.Err)
 	}
 }
 
 func (n *NetworkConnectionReconciler) notifyNickel(message string) {
-	obj := n.conn.Object("com.github.shermp.nickeldbus", "/nickeldbus")
-	call := obj.Call("com.github.shermp.nickeldbus.mwcToast", 0, 5000, "NextCloud Kobo Syncer", message)
+	obj := n.conn.Object(nickelDBusName, nickelDBusPath)
+	call := obj.Call(nickelDBusInterface+".mwcToast", 0, 5000, "NextCloud Kobo Syncer", message)
 	if call.Err != nil {
 		log.Println("Failed to notify Nickel", call.Err)
 	}
