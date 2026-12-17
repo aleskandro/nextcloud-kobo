@@ -56,6 +56,54 @@ func connectTestBus(t *testing.T, address string) *dbus.Conn {
 	return conn
 }
 
+func TestSendToastAndWait(t *testing.T) {
+	address := startTestBus(t)
+	nickel := connectTestBus(t, address)
+	received := make(chan toast, 2)
+	mwcToast := func(duration int32, title, message string) *dbus.Error {
+		if duration <= 0 || duration > 5000 {
+			t.Errorf("Expected a duration accepted by NickelDBus, got %d", duration)
+		}
+		received <- toast{title: title, message: message}
+		return nil
+	}
+	if err := nickel.ExportMethodTable(map[string]interface{}{"mwcToast": mwcToast},
+		nickelDBusPath, nickelDBusInterface); err != nil {
+		t.Fatalf("Failed to export the fake NickelDBus: %v", err)
+	}
+	if _, err := nickel.RequestName(nickelDBusName, dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatalf("Failed to register the fake NickelDBus: %v", err)
+	}
+
+	n := &NetworkConnectionReconciler{conn: connectTestBus(t, address), toastsChan: make(chan toast, 16)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go n.dispatchMessages(ctx)
+
+	n.sendToastAndWait("title", "message", 10*time.Second)
+	// The process may exit as soon as sendToastAndWait returns: the toast must have been received already.
+	select {
+	case got := <-received:
+		if got.title != "title" || got.message != "message" {
+			t.Errorf("Unexpected toast: %+v", got)
+		}
+	default:
+		t.Error("Expected the toast to be received before returning")
+	}
+}
+
+func TestSendToastAndWait_Timeout(t *testing.T) {
+	// Nothing reads the queue
+	n := &NetworkConnectionReconciler{toastsChan: make(chan toast, 1)}
+	for _, name := range []string{"not sent", "queue full"} {
+		start := time.Now()
+		n.sendToastAndWait(name, "", 50*time.Millisecond)
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Errorf("%s: expected to give up after the timeout, took %s", name, elapsed)
+		}
+	}
+}
+
 func TestCheckNickelDBus(t *testing.T) {
 	tests := []struct {
 		name          string

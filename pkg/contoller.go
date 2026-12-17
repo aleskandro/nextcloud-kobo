@@ -10,11 +10,19 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
+// toast is a short message shown on the screen by Nickel.
+type toast struct {
+	title   string
+	message string
+	// sent is optional. If set, it is closed once the toast has been handed to Nickel, or failed to be.
+	sent chan struct{}
+}
+
 type NetworkConnectionReconciler struct {
 	conn          *dbus.Conn
 	dbusChan      chan *dbus.Signal
 	config        *Config
-	toastsChan    chan string
+	toastsChan    chan toast
 	wg            *sync.WaitGroup
 	syncCtx       context.Context
 	syncCtxCancel context.CancelFunc
@@ -29,6 +37,10 @@ const (
 	// up on the bus before reporting it as missing.
 	nickelDBusStartupTimeout = 2 * time.Minute
 	nickelDBusPollInterval   = 5 * time.Second
+	// NickelDBus rejects toasts longer than 5 seconds.
+	toastDuration = 5 * time.Second
+	// Allow the toasts already in the queue to be shown before giving up on waiting for one.
+	toastSendTimeout = 30 * time.Second
 )
 
 var networkConnectionFailedErr = fmt.Errorf("network connection failed")
@@ -49,7 +61,7 @@ func NewNetworkConnectionReconciler(config *Config, ctx context.Context) *Networ
 		conn:       conn,
 		dbusChan:   ch,
 		config:     config,
-		toastsChan: make(chan string, 16),
+		toastsChan: make(chan toast, 16),
 		wg:         &sync.WaitGroup{},
 	}
 	go n.dispatchMessages(ctx)
@@ -173,9 +185,36 @@ func (n *NetworkConnectionReconciler) dispatchMessages(ctx context.Context) {
 		case <-ctx.Done():
 			log.Println("[dispatchMessages] context closed")
 			return
-		case message := <-n.toastsChan:
-			n.notifyNickel(message)
+		case t := <-n.toastsChan:
+			n.notifyNickel(t)
+			if t.sent != nil {
+				close(t.sent)
+			}
+			// Leave the toast on the screen before sending the next one
+			select {
+			case <-ctx.Done():
+			case <-time.After(toastDuration):
+			}
 		}
+	}
+}
+
+// sendToastAndWait queues a toast and waits for it to be handed to Nickel, or for the timeout to expire. It is meant to
+// be used before exiting, as the queued toasts are lost when the process terminates.
+func (n *NetworkConnectionReconciler) sendToastAndWait(title, message string, timeout time.Duration) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	t := toast{title: title, message: message, sent: make(chan struct{})}
+	select {
+	case n.toastsChan <- t:
+	case <-deadline.C:
+		log.Println("Timed out queuing the toast:", title)
+		return
+	}
+	select {
+	case <-t.sent:
+	case <-deadline.C:
+		log.Println("Timed out waiting for the toast to be sent:", title)
 	}
 }
 
@@ -187,11 +226,10 @@ func (n *NetworkConnectionReconciler) rescanBooks() {
 	}
 }
 
-func (n *NetworkConnectionReconciler) notifyNickel(message string) {
+func (n *NetworkConnectionReconciler) notifyNickel(t toast) {
 	obj := n.conn.Object(nickelDBusName, nickelDBusPath)
-	call := obj.Call(nickelDBusInterface+".mwcToast", 0, 5000, "NextCloud Kobo Syncer", message)
+	call := obj.Call(nickelDBusInterface+".mwcToast", 0, int32(toastDuration.Milliseconds()), t.title, t.message)
 	if call.Err != nil {
 		log.Println("Failed to notify Nickel", call.Err)
 	}
-	time.Sleep(time.Second * 5)
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"strings"
 	"time"
 
 	"github.com/google/go-github/v55/github"
@@ -16,39 +17,60 @@ import (
 	"github.com/studio-b12/gowebdav"
 )
 
+// maxFilesPerFolder is the maximum number of files listed for each folder in a toast.
+const maxFilesPerFolder = 3
+
+// syncedFolder holds the files updated by a sync in the local folder of a remote.
+type syncedFolder struct {
+	name  string
+	files []string
+}
+
 func (n *NetworkConnectionReconciler) sync(ctx context.Context) {
 	var (
-		filesMap      map[string][]string
-		nUpdatedFiles int
-		err           error
+		folders []syncedFolder
+		err     error
 	)
 	checkNetworkCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	if err = checkNetwork(checkNetworkCtx); err != nil {
 		log.Println("Network connection failed", err)
 		if !errors.Is(err, networkConnectionFailedErr) {
-			n.toastsChan <- fmt.Sprintf("Failed to sync: %s\n%s", err.Error(), generateFilesString(filesMap))
+			n.toastsChan <- toast{title: "Nextcloud: sync failed", message: err.Error()}
 		}
 		return
 	}
-	filesMap, err = n.syncRemotes(ctx)
-	if err != nil {
-		log.Println("An error occurred during synchronization", err)
-	}
-	for _, files := range filesMap {
-		nUpdatedFiles += len(files)
-	}
-	if nUpdatedFiles > 0 {
-		n.toastsChan <- fmt.Sprintf("Synced %d files:\n%s", nUpdatedFiles, generateFilesString(filesMap))
-	} else {
-		log.Println("No files updated")
-	}
-	log.Println("Sync successful")
+	folders, err = n.syncRemotes(ctx)
+	n.reportSync(ctx, folders, err)
+	// Some files may have been updated even if the sync failed
 	n.rescanBooks()
 }
 
-func (n *NetworkConnectionReconciler) syncRemotes(ctx context.Context) (updatedFiles map[string][]string, err error) {
-	updatedFiles = make(map[string][]string)
+// reportSync logs the result of a sync and queues the toasts to show it. If the sync failed after updating some files,
+// both the updated files and the failure are shown.
+func (n *NetworkConnectionReconciler) reportSync(ctx context.Context, folders []syncedFolder, err error) {
+	nUpdatedFiles := 0
+	for _, folder := range folders {
+		nUpdatedFiles += len(folder.files)
+	}
+	if nUpdatedFiles > 0 {
+		n.toastsChan <- toast{title: syncedTitle(nUpdatedFiles), message: formatSyncedFiles(folders)}
+	} else {
+		log.Println("No files updated")
+	}
+	switch {
+	case err == nil:
+		log.Println("Sync successful")
+	case ctx.Err() != nil:
+		// The daemon is stopping, or a new connection is about to start another sync: this is not a failure
+		log.Println("Sync interrupted", err)
+	default:
+		log.Println("An error occurred during synchronization", err)
+		n.toastsChan <- toast{title: "Nextcloud: sync failed", message: err.Error()}
+	}
+}
+
+func (n *NetworkConnectionReconciler) syncRemotes(ctx context.Context) (folders []syncedFolder, err error) {
 	log.Println("Running sync")
 	for _, r := range n.config.Remotes {
 		if err = ctx.Err(); err != nil {
@@ -59,10 +81,13 @@ func (n *NetworkConnectionReconciler) syncRemotes(ctx context.Context) (updatedF
 		client := gowebdav.NewClient(r.remoteURL.String(), r.Username, r.Password)
 		// 10 Mb/s * 4 min * 60 s/min * 1/8 B/b = 300 MB per file/book max with a 10 Mbps connection(?)
 		client.SetTimeout(time.Minute * 4)
-		updatedFiles[r.String()], err = n.syncFolder(client, ctx, r.RemoteFolder, r.LocalPath)
+		var files []string
+		files, err = n.syncFolder(client, ctx, r.RemoteFolder, r.LocalPath)
+		// Some files may have been updated even if the sync failed later on
+		folders = append(folders, syncedFolder{name: path.Base(r.LocalPath), files: files})
 		if err != nil {
 			log.Println("error syncing folder", r.String(), err)
-			return updatedFiles, fmt.Errorf("error syncing folder %s: %s", r.String(), err)
+			return folders, fmt.Errorf("error syncing folder %s: %s", r.String(), err)
 		}
 		log.Println("Synced remote", r.String())
 	}
@@ -77,7 +102,7 @@ func (n *NetworkConnectionReconciler) syncFolder(client *gowebdav.Client, ctx co
 		return
 	}
 
-	if ensureDirExists(localPath) != nil {
+	if err = ensureDirExists(localPath); err != nil {
 		return
 	}
 	localFileMap := make(map[string]string)
@@ -92,7 +117,7 @@ func (n *NetworkConnectionReconciler) syncFolder(client *gowebdav.Client, ctx co
 		log.Println("Checking file", remoteFilePath, localFilePath)
 		if file.IsDir() {
 			log.Println(remoteFilePath, "is a dir. Executing recursion...", localFilePath)
-			if ensureDirExists(localFilePath) != nil {
+			if err = ensureDirExists(localFilePath); err != nil {
 				return
 			}
 			var updatedFilesRec []string
@@ -179,7 +204,7 @@ func (n *NetworkConnectionReconciler) updateNow() {
 		return
 	}
 	log.Println("Auto update successful")
-	n.toastsChan <- "An update for Nextcloud-Kobo is available"
+	n.sendToastAndWait("Nextcloud: updating", "Installing version "+*release.TagName, toastSendTimeout)
 	os.Exit(0) // Exit to restart the application
 }
 
@@ -211,14 +236,32 @@ func checkNetwork(ctx context.Context) error {
 	return fmt.Errorf("network connection failed")
 }
 
-func generateFilesString(filesMap map[string][]string) (filesString string) {
-	for remote, files := range filesMap {
-		filesString += fmt.Sprintf("Remote: %s\n", remote)
-		for _, file := range files {
-			filesString += fmt.Sprintf("  - %s\n", file)
+// syncedTitle returns the title of the toast shown when files have been synced.
+func syncedTitle(nFiles int) string {
+	if nFiles == 1 {
+		return "Nextcloud: 1 file synced"
+	}
+	return fmt.Sprintf("Nextcloud: %d files synced", nFiles)
+}
+
+// formatSyncedFiles lists the names of the synced files, grouped by folder. Only the first maxFilesPerFolder files of
+// each folder are listed, as a toast is too short-lived to read a long list. Folders with no synced files are omitted.
+func formatSyncedFiles(folders []syncedFolder) string {
+	var lines []string
+	for _, folder := range folders {
+		if len(folder.files) == 0 {
+			continue
+		}
+		lines = append(lines, folder.name)
+		for i, file := range folder.files {
+			if i == maxFilesPerFolder {
+				lines = append(lines, fmt.Sprintf("… and %d more", len(folder.files)-i))
+				break
+			}
+			lines = append(lines, "• "+path.Base(file))
 		}
 	}
-	return
+	return strings.Join(lines, "\n")
 }
 
 func downloadFile(client *gowebdav.Client, remoteFilePath, localFilePath string) error {
