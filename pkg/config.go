@@ -106,6 +106,13 @@ func (r *Remote) validateAndSetup(basePath string) error {
 		return fmt.Errorf("invalid URL: %s", r.URL)
 	}
 
+	// Nextcloud serves shared links and user accounts from different WebDAV endpoints: the public one handles the
+	// username as a share ID, and rejects the credentials of an account
+	webdavEndpoint := "public.php/webdav"
+	if r.Username != "" {
+		webdavEndpoint = "remote.php/webdav"
+	}
+
 	// Check if URL is a shared link (contains "/s/")
 	if strings.Contains(baseURL.Path, "/s/") {
 		parts := strings.Split(baseURL.Path, "/s/")
@@ -117,8 +124,8 @@ func (r *Remote) validateAndSetup(basePath string) error {
 		// Remove "/index.php" if it exists in the path
 		baseURL.Path = strings.Replace(parts[0], "/index.php", "", -1)
 	}
-	// Resolve "public.php/webdav" relative to the base URL
-	webdavPath, _ := url.Parse("public.php/webdav")
+	// Resolve the WebDAV endpoint relative to the base URL
+	webdavPath, _ := url.Parse(webdavEndpoint)
 	r.remoteURL = baseURL.ResolveReference(webdavPath)
 	r.printableURL = fmt.Sprintf("%s:%s", r.remoteURL.Host, r.LocalPath)
 	r.LocalPath = path.Join(basePath, r.LocalPath)

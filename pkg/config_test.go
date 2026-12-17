@@ -83,6 +83,22 @@ func TestRemote_validateAndSetup(t *testing.T) {
 	assert.Equal(t, "xyz123", remote.Username)
 	assert.Equal(t, filepath.Join(basePath, "sync_folder"), remote.LocalPath)
 	assert.Equal(t, "example.com:sync_folder", remote.String())
+	assert.Equal(t, "http://example.com/public.php/webdav", remote.remoteURL.String())
+
+	// Test case with a user account
+	remote = &Remote{
+		URL:          "http://example.com/",
+		Username:     "user",
+		Password:     "password",
+		RemoteFolder: "/Shared/eBooks",
+		LocalPath:    "sync_folder",
+	}
+
+	err = remote.validateAndSetup(basePath)
+	assert.NoError(t, err)
+	assert.Equal(t, "/Shared/eBooks", remote.RemoteFolder)
+	assert.Equal(t, "user", remote.Username)
+	assert.Equal(t, "http://example.com/remote.php/webdav", remote.remoteURL.String())
 
 	// Test case with missing URL
 	remote = &Remote{
