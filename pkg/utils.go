@@ -29,8 +29,6 @@ func removeRemotelyDeletedFiles(localFileMap map[string]string, localPath string
 }
 
 func ensureDirExists(dir string) error {
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		return os.MkdirAll(dir, os.ModePerm)
-	}
-	return nil
+	// MkdirAll does nothing if the directory exists already
+	return os.MkdirAll(dir, os.ModePerm)
 }

@@ -46,6 +46,9 @@ type Remote struct {
 	// remoteURL is the parsed and processed URL that we will use to connect to the remote server
 	remoteURL    *url.URL
 	printableURL string
+	// displayPath is the local path relative to the base path, to show to the reader. If the local path is the base
+	// path itself, it is the name of the base path.
+	displayPath string
 }
 
 func LoadConfig(configFilePath, basePath string) (*Config, error) {
@@ -75,8 +78,35 @@ func LoadConfig(configFilePath, basePath string) (*Config, error) {
 			return nil, err
 		}
 	}
+	if err = checkLocalPathsDoNotOverlap(config.Remotes); err != nil {
+		return nil, err
+	}
 
 	return config, nil
+}
+
+// checkLocalPathsDoNotOverlap returns an error if two remotes sync to the same local folder, or if one syncs inside the
+// local folder of another. A sync deletes the local files that are not on its remote, so such remotes would delete
+// each other's files. The local paths must have been set up by validateAndSetup.
+func checkLocalPathsDoNotOverlap(remotes []Remote) error {
+	for i := range remotes {
+		for j := i + 1; j < len(remotes); j++ {
+			a, b := remotes[i].LocalPath, remotes[j].LocalPath
+			if a == b {
+				return fmt.Errorf("remotes %s and %s sync to the same local path %s", &remotes[i], &remotes[j], a)
+			}
+			if isInside(b, a) || isInside(a, b) {
+				return fmt.Errorf("the local paths of remotes %s and %s are nested: %s and %s",
+					&remotes[i], &remotes[j], a, b)
+			}
+		}
+	}
+	return nil
+}
+
+// isInside returns whether the clean path p is inside the clean directory dir.
+func isInside(p, dir string) bool {
+	return strings.HasPrefix(p, strings.TrimSuffix(dir, "/")+"/")
 }
 
 func (r *Remote) validateAndSetup(basePath string) error {
@@ -106,6 +136,13 @@ func (r *Remote) validateAndSetup(basePath string) error {
 		return fmt.Errorf("invalid URL: %s", r.URL)
 	}
 
+	// Nextcloud serves shared links and user accounts from different WebDAV endpoints: the public one handles the
+	// username as a share ID, and rejects the credentials of an account
+	webdavEndpoint := "public.php/webdav"
+	if r.Username != "" {
+		webdavEndpoint = "remote.php/webdav"
+	}
+
 	// Check if URL is a shared link (contains "/s/")
 	if strings.Contains(baseURL.Path, "/s/") {
 		parts := strings.Split(baseURL.Path, "/s/")
@@ -117,11 +154,22 @@ func (r *Remote) validateAndSetup(basePath string) error {
 		// Remove "/index.php" if it exists in the path
 		baseURL.Path = strings.Replace(parts[0], "/index.php", "", -1)
 	}
-	// Resolve "public.php/webdav" relative to the base URL
-	webdavPath, _ := url.Parse("public.php/webdav")
+	// Resolve the WebDAV endpoint relative to the base URL
+	webdavPath, _ := url.Parse(webdavEndpoint)
 	r.remoteURL = baseURL.ResolveReference(webdavPath)
 	r.printableURL = fmt.Sprintf("%s:%s", r.remoteURL.Host, r.LocalPath)
-	r.LocalPath = path.Join(basePath, r.LocalPath)
+	localPath := path.Join(basePath, r.LocalPath)
+	// A sync deletes the local files that are not on the remote: syncing outside the base path could delete the
+	// reader's own files, or the system's
+	rel, err := filepath.Rel(basePath, localPath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+		return fmt.Errorf("local path %s is outside of %s", r.LocalPath, basePath)
+	}
+	r.LocalPath = localPath
+	r.displayPath = rel
+	if rel == "." {
+		r.displayPath = path.Base(basePath)
+	}
 
 	return nil
 }
