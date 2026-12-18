@@ -12,8 +12,8 @@ synchronize a list of Nextcloud remote endpoints and folders back to a folder on
 automatically activated every time the Kobo device connects to the internet, ensuring that your files are always
 up-to-date.
 
-Note: This software has been tested only on the *Kobo Elipsa 2e*. While it may work on other Kobo devices, compatibility
-is not guaranteed.
+Note: This software has been tested only on the *Kobo Elipsa 2e* and *Kobo Aura ONE* (the latter with firwmare version 4.38.23852).
+While it may work on other Kobo devices, compatibility is not guaranteed.
 
 ## Features
 
