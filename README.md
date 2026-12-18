@@ -59,6 +59,10 @@ remotes:
   local_path: share3/
 ```
 
+   A sync deletes the local files that are not on its remote. So each remote must have its own `local_path`, inside
+   `nextcloud/`, and one must not be inside another: remotes sharing a folder would delete each other's files. With
+   such a configuration, the daemon does not sync and shows the error each time the Kobo connects to Wi-Fi.
+
 4. **Reboot your Kobo**: Safely eject your Kobo device from your computer and reboot it to apply the changes.
 
 5. If the configuration is correct, you will get a message in the UI when the synchronization is complete.

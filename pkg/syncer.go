@@ -20,7 +20,8 @@ import (
 // maxFilesPerFolder is the maximum number of files listed for each folder in a toast.
 const maxFilesPerFolder = 3
 
-// syncedFolder holds the files updated by a sync in the local folder of a remote.
+// syncedFolder holds the files updated by a sync in the local folder of a remote. name is the local path relative to
+// the base path rather than its base name, as remotes may sync to folders with the same base name.
 type syncedFolder struct {
 	name  string
 	files []string
@@ -84,7 +85,7 @@ func (n *NetworkConnectionReconciler) syncRemotes(ctx context.Context) (folders 
 		var files []string
 		files, err = n.syncFolder(client, ctx, r.RemoteFolder, r.LocalPath)
 		// Some files may have been updated even if the sync failed later on
-		folders = append(folders, syncedFolder{name: path.Base(r.LocalPath), files: files})
+		folders = append(folders, syncedFolder{name: r.displayPath, files: files})
 		if err != nil {
 			log.Println("error syncing folder", r.String(), err)
 			return folders, fmt.Errorf("error syncing folder %s: %s", r.String(), err)

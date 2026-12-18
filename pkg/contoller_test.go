@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"log"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -152,5 +154,29 @@ func TestCheckNickelDBus(t *testing.T) {
 				t.Errorf("Expected log to contain %q, got %q", tt.expectedLog, logs.String())
 			}
 		})
+	}
+}
+
+func TestHandleWmNetworkConnected_ConfigError(t *testing.T) {
+	// No config and no D-Bus connection: syncing would panic
+	n := &NetworkConnectionReconciler{
+		configErr:  errors.New("remotes a and b sync to the same local path /x"),
+		toastsChan: make(chan toast, 16),
+		wg:         &sync.WaitGroup{},
+	}
+	n.HandleWmNetworkConnected(context.Background())
+	select {
+	case got := <-n.toastsChan:
+		if got.title != "Nextcloud: invalid configuration" {
+			t.Errorf("Unexpected title %q", got.title)
+		}
+		if !strings.HasPrefix(got.message, "remotes a and b sync to the same local path /x\n") {
+			t.Errorf("Expected the message to start with the error, got %q", got.message)
+		}
+	default:
+		t.Fatal("Expected a toast reporting the configuration error")
+	}
+	if n.syncCtxCancel != nil {
+		t.Error("Expected no sync to be started")
 	}
 }

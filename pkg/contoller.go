@@ -26,6 +26,8 @@ type NetworkConnectionReconciler struct {
 	wg            *sync.WaitGroup
 	syncCtx       context.Context
 	syncCtxCancel context.CancelFunc
+	// configErr is set if the configuration could not be loaded. The daemon then reports it instead of syncing.
+	configErr error
 }
 
 const (
@@ -45,7 +47,10 @@ const (
 
 var networkConnectionFailedErr = fmt.Errorf("network connection failed")
 
-func NewNetworkConnectionReconciler(config *Config, ctx context.Context) *NetworkConnectionReconciler {
+// NewNetworkConnectionReconciler creates the reconciler. If configErr is set, config is ignored: the error is shown
+// once NickelDBus is available and at each network connection, instead of syncing. The daemon keeps running, as
+// exiting would only make run.sh start it again.
+func NewNetworkConnectionReconciler(config *Config, configErr error, ctx context.Context) *NetworkConnectionReconciler {
 	conn, err := dbus.SystemBus()
 	if err != nil {
 		log.Fatalf("Failed to connect to system bus: %v", err)
@@ -61,12 +66,25 @@ func NewNetworkConnectionReconciler(config *Config, ctx context.Context) *Networ
 		conn:       conn,
 		dbusChan:   ch,
 		config:     config,
+		configErr:  configErr,
 		toastsChan: make(chan toast, 16),
 		wg:         &sync.WaitGroup{},
 	}
 	go n.dispatchMessages(ctx)
-	go n.checkNickelDBus(ctx, nickelDBusStartupTimeout, nickelDBusPollInterval)
+	go func() {
+		if n.checkNickelDBus(ctx, nickelDBusStartupTimeout, nickelDBusPollInterval) && n.configErr != nil {
+			n.reportConfigError()
+		}
+	}()
 	return n
+}
+
+// reportConfigError queues a toast showing why the configuration could not be loaded.
+func (n *NetworkConnectionReconciler) reportConfigError() {
+	n.toastsChan <- toast{
+		title:   "Nextcloud: invalid configuration",
+		message: n.configErr.Error() + "\nFix config.yaml, then restart the Kobo.",
+	}
 }
 
 // checkNickelDBus waits for NickelDBus to be available on the system bus and logs an error if it is not within the
@@ -136,6 +154,11 @@ func (n *NetworkConnectionReconciler) Run(ctx context.Context) {
 }
 
 func (n *NetworkConnectionReconciler) HandleWmNetworkConnected(ctx context.Context) {
+	if n.configErr != nil {
+		log.Println("Not syncing, the configuration is invalid:", n.configErr)
+		n.reportConfigError()
+		return
+	}
 	if n.syncCtxCancel != nil {
 		n.syncCtxCancel()
 	}

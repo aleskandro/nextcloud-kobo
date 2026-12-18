@@ -20,10 +20,9 @@ func main() {
 	if err != nil {
 		log.Println("NextCloud Kobo syncer failed at loading config")
 		log.Println(err)
-		return
 	}
 	ctx := SetupSignalHandler()
-	controller := pkg.NewNetworkConnectionReconciler(config, ctx)
+	controller := pkg.NewNetworkConnectionReconciler(config, err, ctx)
 	if *sync {
 		controller.HandleWmNetworkConnected(ctx)
 	}
